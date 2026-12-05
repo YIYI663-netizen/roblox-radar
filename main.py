@@ -1,35 +1,99 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
+Interface
+---------
 Reads each snapshot in MAKEFUN_INPUT_DIR (default /input) and writes, for
 every <id>.in, a file <id>.out in MAKEFUN_OUTPUT_DIR (default /output)
 holding {"ranked": [...]}: up to 10 ids of games under 25,000 visits that
 are most likely to reach 100,000 visits within 30 days after the snapshot,
 surest first.  An empty list is written when nothing is expected to break
-out.  Pure Python 3 standard library, fully deterministic.
+out.  Pure Python 3 standard library only.
 
-Model (fitted and leave-one-out validated on the 12 public practice
-snapshots shipped with the bounty kit):
+Signals used, per game
+----------------------
+* ``daily_visits`` -- the 14 daily visit counts leading up to the snapshot.
+  All trajectory estimation uses only the nonzero days, so launch gaps and
+  zero-filled days do not drag the level down or fabricate a slope.
+* ``visits`` -- cumulative visits; a game is a candidate only while this is
+  below 25,000, and it still needs ``100,000 - visits`` further visits.
+* ``favorites`` / ``visits`` -- the favorites share, a staying-power signal.
+* ``avg_session_min`` -- average session length, the second staying-power
+  signal.  Together the two staying-power signals set how fast the fitted
+  growth rate decays over the 30-day projection (see below).
 
-* Per game, level and growth are estimated robustly from the 14 daily
-  counts: the level is the median of the second half of the nonzero days
-  and the growth rate blends that halves' median-ratio slope with a
-  winsorised log-linear (OLS) slope, so a single huge day cannot fake a
-  trend.  A game whose series is one dominant peak followed by a decaying
-  tail is detected as a spike: it is projected from its pre-spike baseline
-  plus a geometrically decaying tail, which in practice never breaks out.
-* Growth is projected 30 days forward with a per-day persistence factor
-  derived from the game's staying power (favorites share and average
-  session length), and the projection is scaled by the week's platform
-  drift measured on established games (>= 25,000 visits).
-* The projection becomes a breakout probability through a normal CDF on
-  log(projected / needed).  Candidates are ranked by that probability.
-* The answer's length is chosen exactly: under independence, every prefix
-  of the ranking is scored in expectation against the Poisson-binomial
-  distribution of the other games' breakouts (enumerating hit subsets),
-  and the best prefix wins; the empty list wins when no breakout is the
-  likeliest outcome.  A week whose established games are drifting down
-  hard (drift < 0.93) is treated as a no-breakout week outright.
+Per-game trajectory (``_analyze``)
+----------------------------------
+Level and growth are estimated robustly so that one huge day cannot fake a
+trend.  The level is the median of the second half of the nonzero days.
+The growth rate blends two slopes with weight BLEND_W = 0.3 on the second:
+the median-ratio slope (log ratio of the two halves' medians over the gap
+between their mean day indices) and a winsorised log-linear OLS slope, in
+which each point is first clipped to within a factor 3 of the median of
+its +-2-day neighbourhood in log space.  The blended slope is shrunk by
+npts / (npts + SHRINK_K) -- sparse series are trusted less -- and capped to
+[CAP_LO, CAP_HI] = [-0.06, 0.35] log-visits per day.
+
+A series that is one dominant peak followed by a decaying tail is detected
+as a spike instead: the peak must be at least SPIKE_MULT = 4x the median of
+all nonzero days, must not sit on the final day, the last post-peak day
+must be under 65% of the peak, and the mean day-to-day ratio after the peak
+must be under 0.92.  A spike game is projected from its pre-spike baseline
+(median of the pre-peak days) plus a geometrically decaying tail whose
+ratio is the observed post-peak decay clamped to [0.3, 0.85]; in practice
+such a game never accumulates enough visits to break out.
+
+Projection and breakout probability (``_project``)
+--------------------------------------------------
+Non-spike games are projected 30 days forward day by day.  The per-day
+persistence factor rho starts at RHO0 = 1.0, gains Q_FAV = 0.1 for every
+0.1 of favorites share above 6%, and gains Q_SESS = 0.15 for every 10
+session minutes above 15, then is clamped to [0.75, 1.0].  On day t the
+level is multiplied by exp(slope * rho ** (t - 1)) and added to the total,
+so weak staying power bends the growth curve down over the horizon while
+strong staying power keeps it compounding.  The 30-day total becomes a
+breakout probability through a normal CDF on
+log(projected / needed) / SIGMA with SIGMA = 0.3, clamped to
+[1e-6, 0.999].  Candidates are ranked by descending probability, breaking
+ties by the projected/needed ratio and then by game id.
+
+Week type: platform drift (``_week_drift``)
+-------------------------------------------
+The snapshot's week type is read off the established games (>= 25,000
+visits), which are not themselves candidates: drift is the ratio of their
+total visits over the last 3 days to their total over the first 3 days
+(1.0 when there are no established games).  Every candidate's projection
+is scaled by exp(W_DRIFT * (drift - 1.0)) with W_DRIFT = 1.0, so a rising
+platform lifts all projections and a falling one lowers them.  A week
+whose established games are drifting down hard (drift < NONE_DRIFT =
+0.93) is treated as a no-breakout week outright: the answer is the empty
+list regardless of individual probabilities.
+
+Choosing the list: exact expected score (``_select``)
+-----------------------------------------------------
+The answer's length is chosen exactly, not by a probability threshold.
+Under independence, each candidate prefix of the ranking (lengths 1..10)
+is scored in expectation against the Poisson-binomial distribution of the
+remaining games' breakouts: the code enumerates every hit subset of the
+prefix, weights it by its probability, and for each subset averages the
+discounted hit reward (discount 1 / log2(rank + 1) per hit position,
+normalised by the cumulative discount of max(prefix length, total hits,
+capped at 10)) over the suffix distribution of how many of the other
+games break out.  The empty prefix scores P(no breakout at all) and wins
+whenever no positive-length prefix beats it.  The highest-scoring prefix
+is the answer, so the list stops exactly where one more, weaker candidate
+would lower the expected score.
+
+Determinism
+-----------
+The program is fully deterministic: no randomness, no wall-clock or
+environment dependence beyond the two directory variables, input files
+are processed in sorted name order, ranking ties end at the game id, and
+every computation is plain float arithmetic in a fixed order.  The same
+snapshot therefore always produces byte-identical output.
+
+The constants above were fitted and leave-one-out validated on the 12
+public practice snapshots shipped with the bounty kit.
 """
 
 import json
@@ -185,6 +249,34 @@ def _week_drift(games):
     return b / a if a > 0 else 1.0
 
 
+# How the expected score of a candidate prefix is computed, step by step:
+#
+# 1. Suffix counts (Poisson-binomial).  suff[k][b] holds the probability
+#    that exactly b of the games cands[k:] break out, built backwards from
+#    suff[n] = [1, 0, ...] by folding in one game's probability at a time:
+#    row[b] keeps the "this game misses" mass nxt[b] * (1 - p) and gains
+#    the "this game hits" mass nxt[b - 1] * p.  Counts are capped at 11,
+#    with all overflow mass accumulated into bucket 11, because the score
+#    never distinguishes more than 10 total hits.
+# 2. Hit subsets of the prefix.  For a prefix of length plen, every one of
+#    its 2**plen hit subsets is enumerated as a bitmask.  A subset's
+#    probability is the product of p_i over its hits and (1 - p_i) over
+#    its misses; its undiscounted reward num is the sum of DISC[i] =
+#    1 / log2(i + 1) over the hit positions i, and hits is its size.
+# 3. Mixing prefix and suffix.  For each subset, the suffix row
+#    suff[plen][b] gives the probability that exactly b of the *other*
+#    games break out.  With bt = hits + b total breakouts, the subset's
+#    score contribution is num / DEN[max(plen, min(bt, 10))], i.e. its
+#    discounted reward normalised by the cumulative discount of the
+#    longer of the list itself and the capped total hit count.  Averaging
+#    that over b (weighted by suff[plen][b]) and then over all subsets
+#    (weighted by their probabilities) yields the prefix's exact expected
+#    score under independence.
+# 4. Choosing the length.  The empty prefix scores suff[0][0] -- the
+#    probability that nothing breaks out at all.  Prefixes of length
+#    1..10 are tried in order and the first one to beat the running best
+#    replaces it, so ties keep the shorter list and the empty list wins
+#    whenever no prefix beats the no-breakout outcome.
 def _select(cands, drift):
     """cands: [(id, prob)] sorted by descending probability.
 
